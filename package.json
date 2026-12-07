@@ -56,7 +56,7 @@
     "@luigi-project/client": "2.33.0",
     "@luigi-project/core": "2.33.0",
     "@openmfp/config-prettier": "0.9.3",
-    "@openmfp/ngx": "2.3.0",
+    "@openmfp/ngx": "2.3.2",
     "@openmfp/portal-ui-lib": "0.199.39",
     "@playwright/test": "1.65.1",
     "@storybook/angular": "10.6.7",

@@ -13,7 +13,6 @@ import {
   ChangeDetectionStrategy,
   Component,
   DestroyRef,
-  OnInit,
   ViewEncapsulation,
   computed,
   effect,
@@ -21,6 +20,7 @@ import {
   input,
   linkedSignal,
   signal,
+  untracked,
   viewChild,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
@@ -91,7 +91,7 @@ import { catchError, finalize, map } from 'rxjs/operators';
     FormField,
   ],
 })
-export class SearchListDynamicPage implements OnInit {
+export class SearchListDynamicPage {
   LuigiClient = input.required<LuigiClient>();
   context = input.required<ResourceNodeContext>();
 
@@ -181,9 +181,7 @@ export class SearchListDynamicPage implements OnInit {
         return previous;
       }
 
-      const def = filters?.find((f) => f.default);
-      if (def?.property && def?.value !== undefined) return def;
-      return filters?.[0];
+      return this.defaultSearchFilter(filters);
     },
   });
 
@@ -236,6 +234,26 @@ export class SearchListDynamicPage implements OnInit {
   private isNamespaced = computed(() => isNamespacedResource(this.context()));
 
   constructor() {
+    effect((onCleanup) => {
+      this.context();
+      this.LuigiClient();
+
+      untracked(() => {
+        this.resources.set([]);
+        this.totalItemsCount.set(undefined);
+        this.hasMore.set(false);
+        this.filterCounts.set({});
+        this.restoreStateFromNodeParams();
+        this.list();
+        this.loadFilterCounts();
+      });
+
+      onCleanup(() => {
+        this.listSubscription?.unsubscribe();
+        this.countsSubscription?.unsubscribe();
+      });
+    });
+
     effect(() => {
       const rows = this.resources();
       const rd = this.resourceDefinition();
@@ -255,12 +273,6 @@ export class SearchListDynamicPage implements OnInit {
         instances,
       );
     });
-  }
-
-  ngOnInit(): void {
-    this.restoreStateFromNodeParams();
-    this.list();
-    this.loadFilterCounts();
   }
 
   submitSearch(): void {
@@ -327,7 +339,10 @@ export class SearchListDynamicPage implements OnInit {
   }
 
   list(): void {
+    this.listSubscription?.unsubscribe();
+
     if (!this.canDo('list')) {
+      this.loading.set(false);
       this.error.set({
         status: 403,
         title: 'Permission denied',
@@ -336,7 +351,6 @@ export class SearchListDynamicPage implements OnInit {
       return;
     }
 
-    this.listSubscription?.unsubscribe();
     this.error.set(null);
 
     const page = this.currentPage();
@@ -371,11 +385,14 @@ export class SearchListDynamicPage implements OnInit {
         filters: Object.keys(merged).length ? merged : undefined,
       })
       .pipe(
-        finalize(() => this.loading.set(false)),
+        finalize(() => {
+          if (context === this.context()) this.loading.set(false);
+        }),
         takeUntilDestroyed(this.destroyRef),
       )
       .subscribe({
         next: (result) => {
+          if (context !== this.context()) return;
           const total = result.totalCount;
           this.totalItemsCount.set(total);
 
@@ -394,6 +411,7 @@ export class SearchListDynamicPage implements OnInit {
           this.hasMore.set(!!result.nextCursor);
         },
         error: (error: any) => {
+          if (context !== this.context()) return;
           this.error.set({
             status: error.status ?? 400,
             message: this.readErrorDetail(error),
@@ -446,6 +464,7 @@ export class SearchListDynamicPage implements OnInit {
     this.countsSubscription = forkJoin(observables)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe((results) => {
+        if (context !== this.context()) return;
         const counts: Record<string, number | undefined> = {};
         for (const r of results) {
           if (r.count !== undefined) {
@@ -526,10 +545,20 @@ export class SearchListDynamicPage implements OnInit {
     this.searchModel.set(params.q ?? '');
     this.searchKey.set(params.q ?? '');
 
-    const filter = this.searchFilters()?.find(
+    const filters = this.searchFilters();
+    const filter = filters?.find(
       (candidate) => this.tabSlug(candidate) === params.tab,
     );
-    if (filter) this.selectedSearchFilter.set(filter);
+    this.selectedSearchFilter.set(filter ?? this.defaultSearchFilter(filters));
+  }
+
+  private defaultSearchFilter(
+    filters: FieldFilterDefinition[] | undefined,
+  ): FieldFilterDefinition | undefined {
+    const filter = filters?.find((candidate) => candidate.default);
+    return filter?.property && filter.value !== undefined
+      ? filter
+      : filters?.[0];
   }
 
   private shouldUpdateNodeParams(

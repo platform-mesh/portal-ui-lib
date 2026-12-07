@@ -60,7 +60,7 @@ describe('SearchListDynamicPage', () => {
     luigiClient: any = buildLuigiClient(),
   ): ComponentFixture<SearchListDynamicPage> => {
     const f = TestBed.createComponent(SearchListDynamicPage);
-    f.componentInstance.context = buildContext(contextOverrides);
+    f.componentRef.setInput('context', buildContext(contextOverrides)());
     f.componentRef.setInput('LuigiClient', luigiClient);
     f.detectChanges();
     return f;
@@ -764,6 +764,7 @@ describe('SearchListDynamicPage', () => {
 
       expect(component.paginationLimit()).toBe(50);
       expect(component.currentPage()).toBe(1);
+      fixture.detectChanges();
       expect(mockOpenSearchService.listResources.mock.calls.length).toBe(
         callsBefore + 1,
       );
@@ -783,6 +784,7 @@ describe('SearchListDynamicPage', () => {
       component.onPageChange(3);
 
       expect(component.currentPage()).toBe(3);
+      fixture.detectChanges();
       expect(mockOpenSearchService.listResources.mock.calls.length).toBe(
         callsBefore + 1,
       );
@@ -1352,6 +1354,226 @@ describe('SearchListDynamicPage', () => {
         mockOpenSearchService.listResources.mock.calls.length,
       ).toBeGreaterThan(callsBefore);
     });
+
+    it('recovers a failed tab by switching tabs, returning and retrying', () => {
+      const page = filterFixture.componentInstance;
+      let response = new Subject<OpenSearchResult>();
+      mockOpenSearchService.listResources.mockImplementation(() =>
+        response.asObservable(),
+      );
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      (page as any).onFilterTabSelect(1);
+      response.error(new HttpErrorResponse({ status: 500 }));
+      expect(page.error()?.status).toBe(500);
+      expect(page.loading()).toBe(false);
+
+      response = new Subject<OpenSearchResult>();
+      (page as any).onFilterTabSelect(2);
+      expect(mockOpenSearchService.listResources).toHaveBeenLastCalledWith(
+        page.context(),
+        expect.objectContaining({ filters: { status: 'inactive' } }),
+      );
+      expect(page.error()).toBeNull();
+      expect(page.loading()).toBe(true);
+      response.next({
+        results: [{ id: 'inactive' }] as any,
+        nextCursor: '',
+        source: 'os',
+      });
+      response.complete();
+      expect(page.resources()).toEqual([{ id: 'inactive' }]);
+      expect(page.loading()).toBe(false);
+
+      response = new Subject<OpenSearchResult>();
+      (page as any).onFilterTabSelect(1);
+      response.error(new HttpErrorResponse({ status: 500 }));
+      response = new Subject<OpenSearchResult>();
+      page.list();
+      expect(mockOpenSearchService.listResources).toHaveBeenLastCalledWith(
+        page.context(),
+        expect.objectContaining({ filters: { status: 'active' } }),
+      );
+      response.next({
+        results: [{ id: 'active' }] as any,
+        nextCursor: '',
+        source: 'os',
+      });
+      response.complete();
+      expect(page.error()).toBeNull();
+      expect(page.resources()).toEqual([{ id: 'active' }]);
+      expect(page.loading()).toBe(false);
+
+      const calls = mockOpenSearchService.listResources.mock.calls.length;
+      filterFixture.detectChanges();
+      expect(mockOpenSearchService.listResources).toHaveBeenCalledTimes(calls);
+    });
+  });
+
+  describe('context recovery', () => {
+    const filteredContext = {
+      resourceDefinition: {
+        permissionsDefinition: { resource: 'clusters' },
+        ui: { listView: { filters: [{ label: 'All' }] } },
+      },
+    };
+    const result = {
+      results: [{ id: 'healthy' }] as any,
+      nextCursor: '',
+      source: 'os',
+      totalCount: 7,
+    };
+
+    it('automatically loads a healthy context after initialization failed', () => {
+      const response = new Subject<OpenSearchResult>();
+      mockOpenSearchService.listResources.mockImplementation((context: any) =>
+        context.portalContext.openSearchApiUrl
+          ? response.asObservable()
+          : throwError(() => new Error('Search API URL is missing')),
+      );
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const pageFixture = createComponent();
+      const page = pageFixture.componentInstance;
+      expect(page.error()?.message).toBe('Search API URL is missing');
+      expect(page.loading()).toBe(false);
+
+      const healthyContext = buildContext({
+        portalContext: { openSearchApiUrl: '/api/search' },
+      })();
+      pageFixture.componentRef.setInput('context', healthyContext);
+      pageFixture.detectChanges();
+      expect(mockOpenSearchService.listResources).toHaveBeenLastCalledWith(
+        healthyContext,
+        expect.objectContaining({ resource: 'clusters' }),
+      );
+      expect(page.error()).toBeNull();
+      expect(page.loading()).toBe(true);
+      response.next(result);
+      response.complete();
+      expect(page.resources()).toEqual(result.results);
+      expect(page.loading()).toBe(false);
+
+      const calls = mockOpenSearchService.listResources.mock.calls.length;
+      pageFixture.detectChanges();
+      expect(mockOpenSearchService.listResources).toHaveBeenCalledTimes(calls);
+    });
+
+    it('cancels pending reads and clears state when the next context is denied', () => {
+      let tableResponse = new Subject<OpenSearchResult>();
+      let countResponse = new Subject<OpenSearchResult>();
+      mockOpenSearchService.listResources.mockImplementation(
+        (_context: any, request: any) =>
+          request.limit === 1
+            ? countResponse.asObservable()
+            : tableResponse.asObservable(),
+      );
+      const pageFixture = createComponent(filteredContext);
+      const page = pageFixture.componentInstance;
+      tableResponse.next({ ...result, nextCursor: 'next' });
+      countResponse.next(result);
+      countResponse.complete();
+      expect(page.filterTabs()[0].text).toBe('All (7)');
+
+      tableResponse = new Subject<OpenSearchResult>();
+      countResponse = new Subject<OpenSearchResult>();
+      pageFixture.componentRef.setInput(
+        'context',
+        buildContext(filteredContext)(),
+      );
+      pageFixture.detectChanges();
+      expect(page.filterTabs()[0].text).toBe('All');
+      expect(page.resources()).toEqual([]);
+      expect(page.totalItemsCount()).toBeUndefined();
+      expect(page.hasMore()).toBe(false);
+      expect(page.loading()).toBe(true);
+      tableResponse.next({ ...result, nextCursor: 'next' });
+      const oldTableResponse = tableResponse;
+      const oldCountResponse = countResponse;
+      pageFixture.componentRef.setInput(
+        'context',
+        buildContext({
+          ...filteredContext,
+          portalPermissions: { clusters: ['get'] },
+        })(),
+      );
+      const calls = mockOpenSearchService.listResources.mock.calls.length;
+      page.list();
+      expect(oldTableResponse.observed).toBe(false);
+      expect(page.loading()).toBe(false);
+      pageFixture.detectChanges();
+      expect(oldTableResponse.observed).toBe(false);
+      expect(oldCountResponse.observed).toBe(false);
+      expect(mockOpenSearchService.listResources).toHaveBeenCalledTimes(calls);
+      expect(page.resources()).toEqual([]);
+      expect(page.totalItemsCount()).toBeUndefined();
+      expect(page.hasMore()).toBe(false);
+      expect(page.filterTabs()[0].text).toBe('All');
+      expect(page.error()?.status).toBe(403);
+      expect(page.loading()).toBe(false);
+
+      tableResponse = new Subject<OpenSearchResult>();
+      countResponse = new Subject<OpenSearchResult>();
+      pageFixture.componentRef.setInput(
+        'context',
+        buildContext(filteredContext)(),
+      );
+      pageFixture.detectChanges();
+      expect(tableResponse.observed).toBe(true);
+      expect(countResponse.observed).toBe(true);
+      pageFixture.destroy();
+      expect(tableResponse.observed).toBe(false);
+      expect(countResponse.observed).toBe(false);
+    });
+
+    it.each(['result', 'error'])(
+      'ignores stale %s and counts before the context effect runs',
+      (completion) => {
+        const oldTableResponse = new Subject<OpenSearchResult>();
+        const oldCountResponse = new Subject<OpenSearchResult>();
+        const newTableResponse = new Subject<OpenSearchResult>();
+        mockOpenSearchService.listResources.mockImplementation(
+          (_context: any, request: any) =>
+            request.limit === 1
+              ? oldCountResponse.asObservable()
+              : oldTableResponse.asObservable(),
+        );
+        const pageFixture = createComponent(filteredContext);
+        const page = pageFixture.componentInstance;
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        const newContext = buildContext()();
+        pageFixture.componentRef.setInput('context', newContext);
+        if (completion === 'error') {
+          oldTableResponse.error(new HttpErrorResponse({ status: 500 }));
+        } else {
+          oldTableResponse.next({ ...result, nextCursor: 'stale' });
+          oldTableResponse.complete();
+        }
+        oldCountResponse.next(result);
+        oldCountResponse.complete();
+        expect(page.error()).toBeNull();
+        expect(page.resources()).toEqual([]);
+        expect(page.totalItemsCount()).toBeUndefined();
+        expect(page.hasMore()).toBe(false);
+        expect(page.loading()).toBe(true);
+        expect((page as any).filterCounts()).toEqual({});
+
+        mockOpenSearchService.listResources.mockReturnValue(
+          newTableResponse.asObservable(),
+        );
+        pageFixture.detectChanges();
+        expect(mockOpenSearchService.listResources).toHaveBeenLastCalledWith(
+          newContext,
+          expect.objectContaining({ resource: 'clusters' }),
+        );
+        expect(page.filterTabs()).toEqual([]);
+        expect(page.loading()).toBe(true);
+        newTableResponse.next(result);
+        newTableResponse.complete();
+        expect(page.resources()).toEqual(result.results);
+        expect(page.loading()).toBe(false);
+      },
+    );
   });
 
   describe('loadFilterCounts (via ngOnInit)', () => {
@@ -1421,6 +1643,7 @@ describe('SearchListDynamicPage', () => {
 
       expect(component.searchKey()).toBe('my query');
       expect(component.currentPage()).toBe(1);
+      fixture.detectChanges();
       expect(mockOpenSearchService.listResources.mock.calls.length).toBe(
         callsBefore + 1,
       );
@@ -1508,6 +1731,30 @@ describe('SearchListDynamicPage', () => {
       freshFixture.detectChanges();
 
       expect(client.getNodeParams).toHaveBeenCalledWith(true);
+    });
+
+    it('reloads client parameters and the default tab when the client changes', () => {
+      const pageFixture = createComponent(
+        filterContext,
+        buildLuigiClient({ tab: 'active-resources' }),
+      );
+      const page = pageFixture.componentInstance;
+      expect(page.selectedSearchFilter()?.label).toBe('Active resources');
+
+      pageFixture.componentRef.setInput(
+        'LuigiClient',
+        buildLuigiClient({ q: 'new query' }),
+      );
+      pageFixture.detectChanges();
+      expect(page.selectedSearchFilter()?.label).toBe('Inactive');
+      expect(page.searchControl().value()).toBe('new query');
+      expect(mockOpenSearchService.listResources).toHaveBeenCalledWith(
+        page.context(),
+        expect.objectContaining({
+          q: 'new query',
+          filters: { status: 'inactive' },
+        }),
+      );
     });
 
     it('restores the query, pagination and selected tab from desanitised node parameters', () => {
